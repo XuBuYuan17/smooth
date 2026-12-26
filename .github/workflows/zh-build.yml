@@ -1,0 +1,134 @@
+name: zh-build
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 */6 * * *"
+  push:
+    branches: [zh, main]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: zh-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: zh
+          fetch-depth: 0
+
+      - name: Merge upstream main into zh
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote remove upstream 2>/dev/null || true
+          git remote add upstream https://github.com/fursonek/smooth.git
+          git fetch upstream main
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "zh already contains upstream main."
+          else
+            if ! git merge --no-edit upstream/main; then
+              echo "::error title=Upstream merge conflict::fursonek/smooth main changed files that conflict with the zh integration. Merge upstream/main into zh locally, resolve the conflicts, and push to zh."
+              git merge --abort || true
+              exit 1
+            fi
+          fi
+
+      - name: Toolchain
+        run: rustup update stable --no-self-update && rustup default stable
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: zh-${{ hashFiles('Cargo.lock') }}
+          restore-keys: zh-
+
+      - name: Tests
+        run: cargo test --workspace
+
+      - name: Build
+        run: |
+          cargo build --release -p smooth-shell
+          target/release/smooth.exe --version
+
+      - name: Commit refreshed Cargo.lock and push zh
+        run: |
+          if ! git diff --quiet -- Cargo.lock; then
+            git add Cargo.lock
+            git commit -m "Update Cargo.lock for the upstream merge"
+          fi
+          git push origin HEAD:zh
+
+      - name: Package
+        id: pkg
+        shell: pwsh
+        run: |
+          $ver = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/smooth.exe dist/smooth.exe -Force
+          $hash = (Get-FileHash dist/smooth.exe -Algorithm SHA256).Hash.ToLower()
+          $lines = @(
+            "Smooth $ver 简体中文版（非官方整合构建）",
+            "",
+            "来源：上游 fursonek/smooth v$ver + 多语言整合分支 zh 的改动",
+            "构建：GitHub Actions（windows-latest，cargo build --release）",
+            "SHA256(smooth.exe)：$hash",
+            "",
+            "使用方式",
+            "--------",
+            "  smooth.exe --try       安全试跑（不接管任务栏）",
+            "  smooth.exe             正式运行（取代 Windows 任务栏）",
+            "  smooth.exe --install   安装到 %LOCALAPPDATA%\\Programs\\Smooth",
+            "  smooth.exe --quit      退出    smooth.exe --restore    恢复任务栏",
+            "",
+            "切换到中文",
+            "----------",
+            "设置 → 常规 → 语言（地球图标）→ 简体中文；也可选 Auto 跟随系统语言。",
+            "可选语言：English / Polski / 繁體中文 / 简体中文 / 日本語 / 한국어",
+            "",
+            "注意事项",
+            "--------",
+            "1. 这是非官方整合版，上游尚未合并多语言支持。",
+            "2. 内置更新器仍指向官方仓库 fursonek/smooth，建议在 设置 → 关于 关闭自动更新，避免中文界面被官方版覆盖。",
+            "3. 托盘图标（后台运行中）在 设置 → 常规 → 取代任务栏 开启时显示于 Win+A 快速设置底部。",
+            "4. 配置、待办等数据保存在 %LOCALAPPDATA%\\Smooth，与官方版共用。"
+          )
+          $lines | Set-Content -Encoding utf8 "dist/使用说明.txt"
+          Compress-Archive -Path dist/* -DestinationPath "Smooth-$ver-zh.zip" -Force
+          "ver=$ver" >> $env:GITHUB_OUTPUT
+          "hash=$hash" >> $env:GITHUB_OUTPUT
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Smooth-${{ steps.pkg.outputs.ver }}-zh
+          path: Smooth-${{ steps.pkg.outputs.ver }}-zh.zip
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          VER: ${{ steps.pkg.outputs.ver }}
+          HASH: ${{ steps.pkg.outputs.hash }}
+        shell: pwsh
+        run: |
+          $tag = "zh-v$env:VER"
+          $zip = "Smooth-$env:VER-zh.zip"
+          gh release view $tag --repo $env:REPO *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag $zip --repo $env:REPO --title "Smooth $env:VER 简体中文版" --notes "基于上游 fursonek/smooth v$env:VER 的多语言整合分支 zh 自动构建，含简体中文、繁體中文、日本語、한국어。smooth.exe SHA256: $env:HASH"
+          } else {
+            gh release upload $tag $zip --repo $env:REPO --clobber
+          }

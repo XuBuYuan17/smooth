@@ -11,7 +11,7 @@ use crate::win::{self, Call, Ev};
 use smooth_compose::{Bitmap, Gfx};
 use smooth_core::agents::{Agent, Phase};
 use smooth_core::color::{Color, Palette};
-use smooth_core::config::{Agents, Config, Edge, Glass, Hide, Island, Lang, MotionSpeed, MotionStyle, Seat, Theme};
+use smooth_core::config::{Agents, Config, Edge, Glass, Hide, Island, MotionSpeed, MotionStyle, Seat, Theme};
 use smooth_core::edit::TextBox;
 use smooth_core::i18n::tr;
 use smooth_core::release::{Memory, News, Version};
@@ -403,13 +403,32 @@ impl App {
 
     /// Repaint what changed and find out when something happens next.
     fn settle(&mut self) -> Option<Instant> {
+        let now = Instant::now();
+        let grid = &self.st.language_grid;
+        let moving = !grid.settled(now);
+        let expansion = grid.value(now);
+        // Skip imperceptible changes near rest, but always draw the exact endpoint.
+        let delta = (expansion - self.st.language_expansion).abs();
+        if delta > 0.0005 || (!moving && delta > 0.0) {
+            self.st.language_expansion = expansion;
+            // The rows move together. Recompute the scroll extent only at the endpoints.
+            if moving && self.dirty == 0 {
+                for screen in &mut self.screens {
+                    let _ = screen.with(&self.st, self.motion, Slot::Sheet, |cx, s| s.page.reflow(cx, &s.what));
+                }
+                self.check_focus();
+                crate::uia::publish(self);
+            } else {
+                self.dirty |= topic::EDIT;
+            }
+        }
         if self.dirty != 0 {
             self.aside();
             let dirty = std::mem::take(&mut self.dirty);
             self.refresh(dirty);
         }
+        let mut next = moving.then(|| now + Duration::from_millis(8));
         let now = Instant::now();
-        let mut next = None::<Instant>;
         for s in &mut self.screens {
             if let Some(t) = s.tick(now) {
                 next = Some(next.map_or(t, |n| n.min(t)));
@@ -1071,11 +1090,7 @@ impl App {
     /// Everything about how it looks: language, colours, motion.
     pub fn look(&mut self) {
         let (cfg, sys) = (&self.st.cfg, self.st.look);
-        smooth_core::i18n::set_polish(match cfg.general.language {
-            Lang::Auto => sys.polish,
-            Lang::En => false,
-            Lang::Pl => true,
-        });
+        smooth_core::i18n::set_language(cfg.general.language.resolve(sys.language));
         let dark = match cfg.look.theme {
             Theme::Dark => true,
             Theme::Light => false,
@@ -1491,6 +1506,9 @@ impl App {
             Some(button.map_or(bar.rect, |b| b.r.offset(bar.rect.x, bar.rect.y)))
         });
         let fresh = self.panel() != Some(&what);
+        if fresh {
+            self.st.language_grid.set(0.0);
+        }
         let was = std::mem::take(&mut self.soft);
         self.shown.panel = Some(Panel { what: what.clone(), monitor, from: from.unwrap_or(rect(0.0, 0.0, 0.0, 0.0)) });
         self.passing = None;
@@ -1584,6 +1602,7 @@ impl App {
     /// Close what is open. `back`: return the keyboard to whoever had it.
     pub fn close(&mut self, back: bool) {
         self.clear_tray_menu();
+        self.st.language_grid.set(0.0);
         self.close_menu();
         self.shown.tip = None;
         let Some(p) = self.shown.panel.take() else { return };
@@ -1929,7 +1948,7 @@ impl App {
         }
         self.unsaved.config = true;
         self.after(Tick::Save, 400);
-        if was.look != now.look || was.general.language != now.general.language {
+        if was.look != now.look {
             if was.look.font != now.look.font {
                 self.gfx.shared.set_family(&now.look.font);
             }
@@ -1938,6 +1957,8 @@ impl App {
                 self.wallpaper();
             }
             self.after(Tick::Restyle, 25);
+        } else if was.general.language != now.general.language {
+            smooth_core::i18n::set_language(now.general.language.resolve(self.st.look.language));
         }
         if was.general.size != now.general.size || was.bar.edge != now.bar.edge || was.bar.all_screens != now.bar.all_screens {
             let open = self.shown.panel.clone();

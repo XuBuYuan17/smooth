@@ -558,3 +558,4 @@ September = Wrzesień
 October = Październik
 November = Listopad
 December = Grudzień
+{} px = {} px
